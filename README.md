@@ -1,66 +1,96 @@
-# Writing My Own Malloc
+# Writing Your Own Malloc (Deep Explanation)
 
-A custom, bare-metal dynamic memory allocator designed as an educational exercise to reproduce the underlying mechanics of `malloc` and `free` in C/C++. It leverages a static memory pool and manages chunk metadata to allocate and free memory blocks.
+## Introduction
 
-## Project Overview
+This project is a teaching allocator, not a drop-in replacement for system `malloc`. It demonstrates how allocation metadata can be tracked and moved between "free" and "allocated" sets using a fixed in-process buffer (`char heap[640000]` in `main.cpp`).
 
-This project replaces standard standard-library memory management by providing `heap_alloc` and `heap_free`. It operates on a fixed 640KB static array acting as the "heap", and uses a First-Fit algorithmic approach to carve out chunks.
+Why this matters: small allocators expose core systems ideas (chunk metadata, search strategy, fragmentation, and free-list integrity) in a way that is easier to inspect than libc internals.
 
-## Architecture
+## How `malloc` Works (Conceptual)
 
-The allocator relies on three main components:
+Real allocators usually:
 
-- **The Memory Pool**: A static byte array serving as the simulated heap.
-- **Chunk Metadata**: Two sorted arrays (`alloced_Chunks` and `freed_chunks`) track the location and size of active and available memory blocks. Array shifting and binary searching are used to maintain order and perform lookups.
-- **The Allocator Logic**: Algorithms that slice chunks dynamically upon requests and migrate metadata between the `freed` and `alloced` lists.
+1. Request virtual memory from the OS (`mmap`, `brk`/`sbrk`, or both).
+2. Store metadata (size, flags, links) near or separate from user payload.
+3. Satisfy allocation requests from free structures (bins/lists/trees).
+4. Split large free blocks and coalesce adjacent free blocks.
+5. Preserve alignment guarantees (`malloc` must return suitably aligned pointers).
+6. Handle concurrency, edge cases (`malloc(0)`, `free(NULL)`), and corruption defense.
 
-```text
-      Global Scope
-+-----------------------+
-|   char heap[640000]   | (The Memory Pool)
-+-----------------------+
-            ^
-            | (Pointers into heap)
-+-----------------------+       +-----------------------+
-|     freed_chunks      |       |    alloced_Chunks     |
-|  (Lists free chunks)  |       | (Lists in-use chunks) |
-+-----------------------+       +-----------------------+
-            ^                               ^
-            |                               |
-        heap_alloc()                    heap_free()
+This repository intentionally implements only a subset of that model.
+
+## Project Design (This Implementation)
+
+The allocator state lives in globals in `main.cpp`:
+
+- `heap`: fixed 640000-byte byte-array acting as the only memory arena.
+- `freed_chunks`: sorted array of free chunks.
+- `alloced_Chunks`: sorted array of allocated chunks.
+
+Each chunk is:
+
+```cpp
+typedef struct {
+    void *start;
+    size_t size;
+} Chunk;
 ```
+
+Allocation flow (`heap_alloc`):
+
+1. Linear-scan `freed_chunks` for the first chunk with `chunk.size >= size`.
+2. Remove that free chunk from the free list.
+3. Insert allocated part into `alloced_Chunks`.
+4. Insert remainder (tail) back into `freed_chunks`.
+
+Deallocation flow (`heap_free`):
+
+1. Binary-search allocated list for exact starting pointer.
+2. Move that chunk to `freed_chunks`.
+3. Remove it from `alloced_Chunks`.
+
+There is a `chunk_list_merge` helper for coalescing adjacent free chunks, but it is not integrated into `heap_free`.
 
 ## Features
 
-- **First-Fit Allocation Strategy**: Scans free chunks and immediately slices the first one that is adequately sized.
-- **Binary Search Fast Lookups (`bsearch`)**: Locates allocations quickly during the `free` operation.
-- **Heap Dumping**: Features a `chunk_list_dump` utility to inspect memory states, fragmentation, and memory leaks.
+- Fixed-size educational heap.
+- First-fit allocation over a sorted free list.
+- Separate allocated/free chunk tracking.
+- List dump utility (`chunk_list_dump`) for observing allocator state.
 
-## Technologies Used
+## Limitations (Important)
 
-- **Language**: C / C++
+This code is useful for learning, but still intentionally limited compared to a real allocator:
 
-## How It Works
+- Fixed-size heap only (`640000` bytes), no `mmap`/`sbrk`.
+- Fixed-capacity metadata arrays (`chunk_list_CAP = 1024`).
+- No `realloc`/`calloc`.
+- Invalid frees currently return without diagnostics.
+- No hardened corruption checks or guard mechanisms.
 
-1. When `heap_alloc(size)` is called, the system scans the `freed_chunks` list for a block large enough to fulfill the request.
-2. The system calculates the leftover "tail" of the chunk.
-3. The chunk is moved to `alloced_Chunks`, and the smaller "tail" is mapped back into `freed_chunks` to prevent immediate memory waste.
-4. Calling `heap_free(ptr)` triggers a binary search in `alloced_Chunks`. Once located, the chunk's metadata is migrated back into the `freed_chunks` array.
+See `FULL_DOC.md` for line-by-line review and remediation.
 
-## Installation
+## How to Run
 
-Just clone the repository and compile using any compiler such as GCC or Clang. No external dependencies are required.
+### Build
 
 ```bash
-git clone https://github.com/Mido191020/Writing-my-own-malloc.git
-cd Writing-my-own-malloc
+g++ -std=c++17 -Wall -Wextra -pedantic main.cpp -o malloc_test
 ```
 
-## Usage
-
-Compile and run the main entry point to see a demonstration of string allocation and deallocation within the custom heap.
+### Execute
 
 ```bash
-g++ main.cpp -o malloc_test
 ./malloc_test
 ```
+
+The demo allocates and frees one string, then prints chunk lists before/after.
+
+## Learning Value
+
+You can use this project to practice:
+
+- Reasoning about allocator invariants (sortedness, non-overlap, conservation of bytes).
+- Diagnosing fragmentation and metadata bugs.
+- Understanding why pointer arithmetic and alignment are allocator-critical.
+- Evolving a toy allocator toward production ideas (coalescing, bins, thread safety, hardening).
