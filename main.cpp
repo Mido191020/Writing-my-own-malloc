@@ -2,6 +2,8 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <cstddef>
+#include <mutex>
 #define heap_CAP 640000
 #define chunk_list_CAP 1024
 
@@ -23,41 +25,51 @@ typedef struct {
     Chunk chunks[chunk_list_CAP];
 } chunk_List;
 
+constexpr size_t kAlignment = alignof(std::max_align_t);
 
-
-int chunk_start_comper(const Chunk *a,const Chunk * b){
-   const Chunk * a_Chunk=a;
-    const Chunk * b_Chunk=b;
-
-    return  (char *)  a_Chunk->start- (char *) b_Chunk->start;
+size_t align_up(size_t value, size_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
 }
+
+int chunk_start_comper(const void *a, const void *b) {
+    const Chunk *a_chunk = static_cast<const Chunk *>(a);
+    const Chunk *b_chunk = static_cast<const Chunk *>(b);
+
+    if (a_chunk->start < b_chunk->start) {
+        return -1;
+    }
+    if (a_chunk->start > b_chunk->start) {
+        return 1;
+    }
+    return 0;
+}
+
 int chunk_list_find(const chunk_List *list, void *ptr) {
-
-    Chunk key={
-        .start=ptr
-    };
-    Chunk * result=(Chunk *) bsearch(&key,
-                           list->chunks,
-                           list->count,
-                           sizeof(list->chunks[0]),
-                                     (int (*)(const void *, const void *))chunk_start_comper);;
-    if (result !=0){
-    assert(list->chunks<=result);
-        return (result-list->chunks)/ sizeof (list->chunks[0]);
-
-    } else{
+    Chunk key = {ptr, 0};
+    Chunk *result = static_cast<Chunk *>(bsearch(&key,
+                                                 list->chunks,
+                                                 list->count,
+                                                 sizeof(list->chunks[0]),
+                                                 chunk_start_comper));
+    if (result != nullptr) {
+        assert(list->chunks <= result);
+        return static_cast<int>(result - list->chunks);
+    } else {
         return -1;
     }
 }
 
 int chunk_list_insert(chunk_List *list, void *start, size_t size) {
-    assert(list->count < chunk_list_CAP);
+    if (list->count >= chunk_list_CAP) {
+        return -1;
+    }
+
     list->chunks[list->count].start = start;
     list->chunks[list->count].size = size;
 
-    for (int i = list->count; i > 0
-    && list->chunks[i].start<list->chunks[i - 1].start;
-    --i) {
+    for (size_t i = list->count; i > 0
+                                && list->chunks[i].start < list->chunks[i - 1].start;
+         --i) {
         //swap them for sorting purpose
         Chunk temp = list->chunks[i];
         list->chunks[i] = list->chunks[i - 1];
@@ -69,11 +81,14 @@ int chunk_list_insert(chunk_List *list, void *start, size_t size) {
 }
 
 int chunk_list_remove(chunk_List *list, size_t index) {
-    assert(index<=list->count);
-    for (int i = 0; i < list->count-1; ++i) {
-        list->chunks[i]=list->chunks[i+1];
+    if (index >= list->count) {
+        return -1;
     }
-    list->count-=1;
+
+    for (size_t i = index; i + 1 < list->count; ++i) {
+        list->chunks[i] = list->chunks[i + 1];
+    }
+    list->count -= 1;
     return 0;
 }
 
@@ -88,52 +103,11 @@ void chunk_list_dump(const chunk_List *list) {
 
 char heap[heap_CAP] = {0};
 
-chunk_List alloced_Chunks = {0};
-chunk_List freed_chunks = {
-        .count=1,
-        .chunks={
-                [0]={.start=heap,.size=sizeof (heap)}
-        },
-};
+chunk_List alloced_Chunks = {};
+chunk_List freed_chunks = {1, {{heap, sizeof(heap)}}};
+std::mutex heap_mutex;
 
-void *heap_alloc(size_t size) {
-    if (size>0){
-        for(int i=0;i<freed_chunks.count;i++){
-            const Chunk chunk=freed_chunks.chunks[i];
-            if(chunk.size>=size){
-                chunk_list_remove(&freed_chunks,i);
-                const size_t tail_size=chunk.size-size;
-                chunk_list_insert(&alloced_Chunks,chunk.start,size);
-
-                if (tail_size>0){
-                    chunk_list_insert(&freed_chunks,(int *)chunk.start+size,tail_size);
-                }
-            }
-            return chunk.start;
-        }
-        return NULL;
-    }
-
-}
-
-void heap_free(void *ptr) {
-
-    if (ptr!=NULL){
-        const int index = chunk_list_find(&alloced_Chunks,ptr);
-        assert(index>=0);
-        chunk_list_insert(&freed_chunks,
-                          alloced_Chunks.chunks[index].start,
-                          alloced_Chunks.chunks[index].size );
-        chunk_list_remove(&alloced_Chunks,(size_t)index);
-    }
-}
-
-void heap_collect() {
-    UNIMPLEMENTED;
-}
-
-void chunk_list_merge(chunk_List *dst, const chunk_List *src)
-{
+void chunk_list_merge(chunk_List *dst, const chunk_List *src) {
     dst->count = 0;
 
     for (size_t i = 0; i < src->count; ++i) {
@@ -142,15 +116,85 @@ void chunk_list_merge(chunk_List *dst, const chunk_List *src)
         if (dst->count > 0) {
             Chunk *top_chunk = &dst->chunks[dst->count - 1];
 
-            if ((int *)top_chunk->start + top_chunk->size == chunk.start) {
+            if ((char *)top_chunk->start + top_chunk->size == chunk.start) {
                 top_chunk->size += chunk.size;
             } else {
-                chunk_list_insert(dst, chunk.start, chunk.size);
+                assert(chunk_list_insert(dst, chunk.start, chunk.size) == 0);
             }
         } else {
-            chunk_list_insert(dst, chunk.start, chunk.size);
+            assert(chunk_list_insert(dst, chunk.start, chunk.size) == 0);
         }
     }
+}
+
+void heap_collect_locked() {
+    chunk_List merged = {};
+    chunk_list_merge(&merged, &freed_chunks);
+    freed_chunks = merged;
+}
+
+void *heap_alloc(size_t size) {
+    if (size == 0) {
+        return NULL;
+    }
+
+    size = align_up(size, kAlignment);
+
+    std::lock_guard<std::mutex> guard(heap_mutex);
+    for (size_t i = 0; i < freed_chunks.count; ++i) {
+        const Chunk chunk = freed_chunks.chunks[i];
+        if (chunk.size >= size) {
+            if (chunk_list_remove(&freed_chunks, i) != 0) {
+                return NULL;
+            }
+
+            if (chunk_list_insert(&alloced_Chunks, chunk.start, size) != 0) {
+                chunk_list_insert(&freed_chunks, chunk.start, chunk.size);
+                return NULL;
+            }
+
+            const size_t tail_size = chunk.size - size;
+            if (tail_size > 0) {
+                void *tail_start = (char *)chunk.start + size;
+                if (chunk_list_insert(&freed_chunks, tail_start, tail_size) != 0) {
+                    const int alloc_index = chunk_list_find(&alloced_Chunks, chunk.start);
+                    if (alloc_index >= 0) {
+                        chunk_list_remove(&alloced_Chunks, (size_t)alloc_index);
+                    }
+                    chunk_list_insert(&freed_chunks, chunk.start, chunk.size);
+                    return NULL;
+                }
+            }
+            return chunk.start;
+        }
+    }
+    return NULL;
+}
+
+void heap_free(void *ptr) {
+    if (ptr != NULL) {
+        std::lock_guard<std::mutex> guard(heap_mutex);
+        const int index = chunk_list_find(&alloced_Chunks, ptr);
+        if (index < 0) {
+            return;
+        }
+
+        const Chunk chunk = alloced_Chunks.chunks[index];
+        if (chunk_list_remove(&alloced_Chunks, (size_t)index) != 0) {
+            return;
+        }
+
+        if (chunk_list_insert(&freed_chunks, chunk.start, chunk.size) != 0) {
+            chunk_list_insert(&alloced_Chunks, chunk.start, chunk.size);
+            return;
+        }
+        heap_collect_locked();
+    }
+}
+
+void heap_collect() {
+    std::lock_guard<std::mutex> guard(heap_mutex);
+    heap_collect_locked();
 }
 int main() {
     // Dump the initial state of allocated and freed chunks
