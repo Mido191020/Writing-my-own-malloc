@@ -28,6 +28,12 @@ typedef struct {
 constexpr size_t kAlignment = alignof(std::max_align_t);
 
 size_t align_up(size_t value, size_t alignment) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        return 0;
+    }
+    if (value > SIZE_MAX - (alignment - 1)) {
+        return 0;
+    }
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
@@ -138,6 +144,9 @@ void *heap_alloc(size_t size) {
         return NULL;
     }
 
+    if (size > SIZE_MAX - (kAlignment - 1)) {
+        return NULL;
+    }
     size = align_up(size, kAlignment);
 
     std::lock_guard<std::mutex> guard(heap_mutex);
